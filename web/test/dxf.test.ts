@@ -6,7 +6,9 @@
 // double-shipped, metres scale the frame, and nothing is dropped silently.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { buildSheetDxf, dxfLayerName, dxfFileName, DXF_STAMP } from "../src/lib/dxf.ts";
+import { readFileSync } from "node:fs";
+import { fileURLToPath } from "node:url";
+import { buildSheetDxf, dxfLayerName, dxfFileName, polylabel, DXF_STAMP, SCALE_UNCONFIRMED_STAMP, type DxfSheetInput } from "../src/lib/dxf.ts";
 import { computeShapeMetrics } from "../src/lib/shapeMetrics.js";
 
 const SHEET = "plan.pdf#1";
@@ -177,4 +179,394 @@ test("file names are filesystem-safe and carry the sheet", () => {
   assert.equal(dxfFileName("Mayflower Apts", "A-101"), "Mayflower Apts_A-101.dxf");
   assert.equal(dxfFileName("", "plan.pdf#2"), "takeoff_plan.pdf#2.dxf");
   assert.equal(dxfFileName("a/b:c", ""), "a-b-c.dxf");
+});
+
+// ---------------------------------------------------------------------------
+// MeasureSquare DXF profile (PR1) — parseDxfForTest, structural R2000 audit,
+// round-trip area/perimeter fidelity in ft & in, polylabel visual center,
+// layer invariants, draft/unconfirmed-scale stamp, NTS skip, and sample DXF.
+
+interface ParsedDxfEntity {
+  type: string;
+  handle: string;
+  owner: string;
+  layer: string;
+  pts: [number, number][];
+  endPt?: [number, number];
+  closed: boolean;
+  r?: number;
+  text?: string;
+  height?: number;
+}
+
+interface ParsedDxf {
+  stamp: string;
+  sections: string[];
+  header: Map<string, string[]>;
+  tables: string[];
+  layers: { name: string; color: number; handle: string }[];
+  handles: string[];
+  entities: ParsedDxfEntity[];
+  eof: boolean;
+}
+
+function parseDxfForTest(dxf: string): ParsedDxf {
+  const p = pairs(dxf);
+  const stamp = p[0]?.[0] === 999 ? p[0][1] : "";
+  const sections: string[] = [];
+  const header = new Map<string, string[]>();
+  const tables: string[] = [];
+  const layers: ParsedDxf["layers"] = [];
+  const handles: string[] = [];
+  const ents: ParsedDxfEntity[] = [];
+
+  let sec = "";
+  let inTable = "";
+  let curHeaderVar = "";
+  let curLayer: { name: string; color: number; handle: string } | null = null;
+  let curEnt: ParsedDxfEntity | null = null;
+
+  for (let i = 0; i < p.length; i++) {
+    const [c, v] = p[i];
+    if (c === 0 && v === "SECTION" && p[i + 1]?.[0] === 2) {
+      sec = p[i + 1][1];
+      sections.push(sec);
+      i++;
+      continue;
+    }
+    if (c === 0 && v === "ENDSEC") {
+      if (curLayer) { layers.push(curLayer); curLayer = null; }
+      curEnt = null;
+      sec = "";
+      inTable = "";
+      curHeaderVar = "";
+      continue;
+    }
+    if ((c === 5 && curHeaderVar !== "$HANDSEED") || c === 105) handles.push(v);
+
+    if (sec === "HEADER") {
+      if (c === 9) { curHeaderVar = v; header.set(v, []); }
+      else if (curHeaderVar) header.get(curHeaderVar)!.push(`${c}:${v}`);
+    } else if (sec === "TABLES") {
+      if (c === 0 && v === "TABLE" && p[i + 1]?.[0] === 2) {
+        inTable = p[i + 1][1];
+        tables.push(inTable);
+        i++;
+        continue;
+      }
+      if (c === 0 && v === "ENDTAB") {
+        if (curLayer) { layers.push(curLayer); curLayer = null; }
+        inTable = "";
+        continue;
+      }
+      if (inTable === "LAYER") {
+        if (c === 0 && v === "LAYER") {
+          if (curLayer) layers.push(curLayer);
+          curLayer = { name: "", color: 7, handle: "" };
+        } else if (curLayer) {
+          if (c === 2) curLayer.name = v;
+          if (c === 62) curLayer.color = Number(v);
+          if (c === 5) curLayer.handle = v;
+        }
+      }
+    } else if (sec === "ENTITIES") {
+      if (c === 0) {
+        curEnt = { type: v, handle: "", owner: "", layer: "", pts: [], closed: false };
+        ents.push(curEnt);
+      } else if (curEnt) {
+        if (c === 5) curEnt.handle = v;
+        if (c === 330) curEnt.owner = v;
+        if (c === 8) curEnt.layer = v;
+        if (c === 10) curEnt.pts.push([Number(v), 0]);
+        if (c === 20 && curEnt.pts.length) curEnt.pts[curEnt.pts.length - 1][1] = Number(v);
+        if (c === 11) curEnt.endPt = [Number(v), curEnt.endPt?.[1] ?? 0];
+        if (c === 21) curEnt.endPt = [curEnt.endPt?.[0] ?? 0, Number(v)];
+        if (c === 70) curEnt.closed = (Number(v) & 1) === 1;
+        if (c === 40) { if (curEnt.type === "CIRCLE") curEnt.r = Number(v); else curEnt.height = Number(v); }
+        if (c === 1) curEnt.text = v;
+      }
+    }
+  }
+  const eof = p.length > 0 && p[p.length - 1][0] === 0 && p[p.length - 1][1] === "EOF";
+  return { stamp, sections, header, tables, layers, handles, entities: ents, eof };
+}
+
+function auditR2000(parsed: ParsedDxf, expectedInsunits: number) {
+  assert.ok(parsed.stamp.startsWith(DXF_STAMP), "stamp starts with DXF_STAMP");
+  assert.deepEqual(parsed.sections, ["HEADER", "CLASSES", "TABLES", "BLOCKS", "ENTITIES", "OBJECTS"]);
+  assert.equal(parsed.eof, true, "file terminates with EOF");
+  assert.deepEqual(parsed.header.get("$ACADVER"), ["1:AC1015"]);
+  assert.deepEqual(parsed.header.get("$INSUNITS"), [`70:${expectedInsunits}`]);
+  assert.deepEqual(parsed.tables, ["VPORT", "LTYPE", "LAYER", "STYLE", "VIEW", "UCS", "APPID", "DIMSTYLE", "BLOCK_RECORD"]);
+  assert.equal(new Set(parsed.handles).size, parsed.handles.length, "all handles unique");
+  const seedRaw = parsed.header.get("$HANDSEED")?.[0]?.split(":")[1] ?? "0";
+  const seed = parseInt(seedRaw, 16);
+  assert.ok(Number.isFinite(seed) && seed > 0, "$HANDSEED valid hex");
+  for (const hd of parsed.handles) {
+    assert.ok(parseInt(hd, 16) < seed, `handle ${hd} below $HANDSEED ${seedRaw}`);
+  }
+  const declaredLayers = new Set(parsed.layers.map((l) => l.name));
+  assert.ok(declaredLayers.has("0"), "layer 0 declared");
+  for (const e of parsed.entities) {
+    assert.ok(declaredLayers.has(e.layer), `entity layer ${e.layer} declared in LAYER table`);
+    assert.ok(e.handle.length > 0, `entity ${e.type} has handle`);
+  }
+}
+
+function pointInRing(pt: [number, number], ring: [number, number][]): boolean {
+  let inside = false;
+  const [px, py] = pt;
+  for (let i = 0, j = ring.length - 1; i < ring.length; j = i++) {
+    const [xi, yi] = ring[i], [xj, yj] = ring[j];
+    if ((yi > py) !== (yj > py) && px < ((xj - xi) * (py - yi)) / (yj - yi) + xi) inside = !inside;
+  }
+  return inside;
+}
+
+function polylineLength(pts: [number, number][], closed: boolean): number {
+  let sum = 0;
+  const n = pts.length;
+  for (let i = 0; i < (closed ? n : n - 1); i++) {
+    const [x0, y0] = pts[i], [x1, y1] = pts[(i + 1) % n];
+    sum += Math.hypot(x1 - x0, y1 - y0);
+  }
+  return sum;
+}
+
+/** Synthetic multi-room plan (zero customer data) matching demo/measuresquare-synthetic-sample.dxf.
+ * Sheet is 3000×2000 px at 0.05 ft/px = 150 ft × 100 ft:
+ * - 101 LOBBY (LVT-1): 30×20 ft = 600 SF gross, 6×4 ft = 24 SF centered column hole → 576 SF net, 100 LF outer perimeter
+ * - 102 CORRIDOR (CPT-1): L-shaped concave room (40×10 + 10×20 = 600 SF), 140 LF perimeter
+ * - 103 OFFICE (FINISH-TBD): 15×12 ft = 180 SF, 54 LF perimeter
+ * - RB-1 base along 101 LOBBY perimeter: 100 LF open polyline
+ */
+function syntheticMsqPlan(overrides: Partial<DxfSheetInput> = {}): DxfSheetInput {
+  return {
+    sheet_id: "SYNTHETIC-A101.pdf#1",
+    label: "A-101",
+    dims: { w: 3000, h: 2000 },
+    upp: 0.05,
+    scale_confirmed: false,
+    status: "draft",
+    conditions: [
+      { id: "c-lvt", finish_tag: "LVT-1", name: "Luxury Vinyl Tile" },
+      { id: "c-cpt", finish_tag: "CPT-1", name: "Modular Carpet Tile" },
+      { id: "c-rb", finish_tag: "RB-1", name: "4in Rubber Base" },
+      { id: "c-tbd", finish_tag: "FINISH-TBD", name: "Finish TBD", finishStatus: "tbd" },
+    ],
+    shapes: [
+      {
+        id: "r-lobby",
+        sheet_id: "SYNTHETIC-A101.pdf#1",
+        condition_id: "c-lvt",
+        measure_role: "floor_area",
+        label: "101 LOBBY",
+        // x: 15..45 ft (0.10..0.30), y_top: 10..30 ft (0.10..0.30) → 30×20 = 600 SF
+        verts_norm: [[0.10, 0.10], [0.30, 0.10], [0.30, 0.30], [0.10, 0.30]],
+        // centered column island: x: 27..33 ft (0.18..0.22), y_top: 18..22 ft (0.18..0.22) → 6×4 = 24 SF
+        verts_norm_holes: [[[0.18, 0.18], [0.22, 0.18], [0.22, 0.22], [0.18, 0.22]]],
+      },
+      {
+        id: "r-lobby-deduct-reconciled",
+        sheet_id: "SYNTHETIC-A101.pdf#1",
+        condition_id: "c-lvt",
+        measure_role: "deduct",
+        cuts_shape_id: "r-lobby",
+        verts_norm: [[0.18, 0.18], [0.22, 0.18], [0.22, 0.22], [0.18, 0.22]],
+      },
+      {
+        id: "r-corridor",
+        sheet_id: "SYNTHETIC-A101.pdf#1",
+        condition_id: "c-cpt",
+        measure_role: "floor_area",
+        label: "102 CORRIDOR",
+        // L-shape: x in [60..100 ft] (0.40..0.6666667), y_top in [10..40 ft] (0.10..0.40)
+        // Top leg 40×10 ft + Left leg 10×20 ft = 600 SF, perimeter = 40+10+30+20+10+30 = 140 LF
+        verts_norm: [
+          [60 / 150, 10 / 100],
+          [100 / 150, 10 / 100],
+          [100 / 150, 20 / 100],
+          [70 / 150, 20 / 100],
+          [70 / 150, 40 / 100],
+          [60 / 150, 40 / 100],
+        ],
+      },
+      {
+        id: "r-office-tbd",
+        sheet_id: "SYNTHETIC-A101.pdf#1",
+        condition_id: "c-tbd",
+        measure_role: "floor_area",
+        label: "103 OFFICE",
+        finishStatus: "tbd",
+        // 15×12 ft = 180 SF, perimeter = 54 LF
+        verts_norm: [[15 / 150, 45 / 100], [30 / 150, 45 / 100], [30 / 150, 57 / 100], [15 / 150, 57 / 100]],
+      },
+      {
+        id: "b-lobby",
+        sheet_id: "SYNTHETIC-A101.pdf#1",
+        condition_id: "c-rb",
+        measure_role: "linear",
+        // 100 LF perimeter run around 101 LOBBY
+        verts_norm: [[0.10, 0.10], [0.30, 0.10], [0.30, 0.30], [0.10, 0.30], [0.10, 0.10]],
+      },
+    ],
+    ...overrides,
+  };
+}
+
+test("default CAD profile stays byte-identical when profile is omitted vs explicit 'cad'", () => {
+  const input: DxfSheetInput = { sheet_id: SHEET, label: "A-101", dims: DIMS, upp: UPP, shapes: [room], conditions: CONDS };
+  const a = buildSheetDxf(input);
+  const b = buildSheetDxf(input, { profile: "cad" });
+  assert.equal(a.dxf, b.dxf);
+  assert.deepEqual(a.layers, ["OT-LVT-1", "OT-LABELS"]);
+  assert.deepEqual(a.warnings, []);
+});
+
+test("measuresquare profile (feet): R2000 audit, layer invariants, 20'-0\" scale bar, area/perimeter within 0.01, labels inside outer & outside holes", () => {
+  const plan = syntheticMsqPlan();
+  const build = buildSheetDxf(plan, { profile: "measuresquare" });
+  const parsed = parseDxfForTest(build.dxf);
+
+  auditR2000(parsed, 2);
+  assert.equal(build.skipped_sheet, undefined);
+  assert.deepEqual(build.warnings, [SCALE_UNCONFIRMED_STAMP]);
+  assert.deepEqual(build.skipped.map((s) => s.id), ["r-lobby-deduct-reconciled"]);
+
+  // Required layers present
+  for (const expected of ["OT-FLR-LVT-1", "OT-HOLE-LVT-1", "OT-FLR-CPT-1", "OT-FLR-TBD", "OT-BASE-RB-1", "OT-ROOMS-CLEAN", "OT-LABELS", "OT-SCALE-REF", "OT-NOTES"]) {
+    assert.ok(build.layers.includes(expected), `layer ${expected} present`);
+  }
+
+  const on = (layer: string) => parsed.entities.filter((e) => e.layer === layer);
+
+  // Layer invariants & geometry fidelity (within 0.01 SF / 0.01 LF)
+  const lobbyOuter = on("OT-FLR-LVT-1");
+  const lobbyHole = on("OT-HOLE-LVT-1");
+  assert.equal(lobbyOuter.length, 1);
+  assert.equal(lobbyHole.length, 1);
+  assert.equal(lobbyOuter[0].closed, true);
+  assert.equal(lobbyHole[0].closed, true);
+  assert.ok(Math.abs(shoelace(lobbyOuter[0].pts) - 600) < 0.01, "lobby gross area = 600 SF");
+  assert.ok(Math.abs(shoelace(lobbyHole[0].pts) - 24) < 0.01, "lobby hole area = 24 SF");
+  assert.ok(Math.abs((shoelace(lobbyOuter[0].pts) - shoelace(lobbyHole[0].pts)) - 576) < 0.01, "lobby net area = 576 SF");
+  assert.ok(Math.abs(polylineLength(lobbyOuter[0].pts, true) - 100) < 0.01, "lobby perimeter = 100 LF");
+
+  const corr = on("OT-FLR-CPT-1");
+  assert.equal(corr.length, 1);
+  assert.equal(corr[0].closed, true);
+  assert.ok(Math.abs(shoelace(corr[0].pts) - 600) < 0.01, "corridor L-shape area = 600 SF");
+  assert.ok(Math.abs(polylineLength(corr[0].pts, true) - 140) < 0.01, "corridor L-shape perimeter = 140 LF");
+
+  const tbd = on("OT-FLR-TBD");
+  assert.equal(tbd.length, 1);
+  assert.equal(tbd[0].closed, true);
+  assert.ok(Math.abs(shoelace(tbd[0].pts) - 180) < 0.01, "TBD office area = 180 SF");
+  assert.ok(Math.abs(polylineLength(tbd[0].pts, true) - 54) < 0.01, "TBD office perimeter = 54 LF");
+
+  const base = on("OT-BASE-RB-1");
+  assert.equal(base.length, 1);
+  assert.equal(base[0].closed, false);
+  assert.ok(Math.abs(polylineLength(base[0].pts, false) - 100) < 0.01, "base run = 100 LF");
+
+  // OT-ROOMS-CLEAN carries every floor outer ring + every hole ring (3 rooms + 1 hole = 4 closed rings)
+  const clean = on("OT-ROOMS-CLEAN");
+  assert.equal(clean.length, 4);
+  assert.ok(clean.every((e) => e.type === "LWPOLYLINE" && e.closed), "every clean room entity is a closed LWPOLYLINE");
+
+  // Labels via polylabel: strictly inside outer ring AND strictly outside holes
+  const labels = on("OT-LABELS");
+  assert.equal(labels.length, 3);
+  const labelByText = new Map(labels.map((l) => [l.text!, l.pts[0]]));
+  const lobbyLabel = labelByText.get("101 LOBBY")!;
+  assert.ok(pointInRing(lobbyLabel, lobbyOuter[0].pts), "101 LOBBY label inside outer ring");
+  assert.ok(!pointInRing(lobbyLabel, lobbyHole[0].pts), "101 LOBBY label outside centered column hole");
+  const corrLabel = labelByText.get("102 CORRIDOR")!;
+  assert.ok(pointInRing(corrLabel, corr[0].pts), "102 CORRIDOR label inside concave L-shape");
+  const tbdLabel = labelByText.get("103 OFFICE")!;
+  assert.ok(pointInRing(tbdLabel, tbd[0].pts), "103 OFFICE label inside outer ring");
+
+  // 20'-0" scale reference bar on OT-SCALE-REF
+  const scaleLines = on("OT-SCALE-REF").filter((e) => e.type === "LINE");
+  assert.equal(scaleLines.length, 3, "main bar + 2 end ticks");
+  const barLen = Math.hypot(scaleLines[0].endPt![0] - scaleLines[0].pts[0][0], scaleLines[0].endPt![1] - scaleLines[0].pts[0][1]);
+  assert.ok(Math.abs(barLen - 20) < 1e-4, `scale bar length = 20 ft, got ${barLen}`);
+
+  // Unconfirmed-scale stamp on OT-NOTES
+  const noteTexts = on("OT-NOTES").filter((e) => e.type === "TEXT").map((e) => e.text);
+  assert.ok(noteTexts.includes(SCALE_UNCONFIRMED_STAMP), "OT-NOTES carries unconfirmed-scale stamp");
+});
+
+test("measuresquare profile (inches): $INSUNITS=1, area within 0.01 SF and perimeter within 0.01 LF, 240\" scale bar", () => {
+  const plan = syntheticMsqPlan({ scale_confirmed: true, status: "approved" });
+  const build = buildSheetDxf(plan, { profile: "measuresquare", units: "in" });
+  const parsed = parseDxfForTest(build.dxf);
+
+  auditR2000(parsed, 1);
+  assert.deepEqual(build.warnings, [], "confirmed approved sheet emits no unconfirmed-scale warning");
+
+  const on = (layer: string) => parsed.entities.filter((e) => e.layer === layer);
+  const noteTexts = on("OT-NOTES").filter((e) => e.type === "TEXT").map((e) => e.text);
+  assert.ok(!noteTexts.includes(SCALE_UNCONFIRMED_STAMP), "confirmed approved sheet omits unconfirmed stamp");
+
+  // Area in sq in / 144 = SF; perimeter in in / 12 = LF
+  const lobbyOuter = on("OT-FLR-LVT-1")[0];
+  const lobbyHole = on("OT-HOLE-LVT-1")[0];
+  const lobbyNetSf = (shoelace(lobbyOuter.pts) - shoelace(lobbyHole.pts)) / 144;
+  assert.ok(Math.abs(lobbyNetSf - 576) < 0.01, `inches lobby net SF = 576, got ${lobbyNetSf}`);
+  assert.ok(Math.abs(polylineLength(lobbyOuter.pts, true) / 12 - 100) < 0.01, "inches lobby perimeter = 100 LF");
+
+  const corr = on("OT-FLR-CPT-1")[0];
+  assert.ok(Math.abs(shoelace(corr.pts) / 144 - 600) < 0.01, "inches corridor area = 600 SF");
+  assert.ok(Math.abs(polylineLength(corr.pts, true) / 12 - 140) < 0.01, "inches corridor perimeter = 140 LF");
+
+  const base = on("OT-BASE-RB-1")[0];
+  assert.ok(Math.abs(polylineLength(base.pts, false) / 12 - 100) < 0.01, "inches base run = 100 LF");
+
+  const scaleLines = on("OT-SCALE-REF").filter((e) => e.type === "LINE");
+  const barLenIn = Math.hypot(scaleLines[0].endPt![0] - scaleLines[0].pts[0][0], scaleLines[0].endPt![1] - scaleLines[0].pts[0][1]);
+  assert.ok(Math.abs(barLenIn - 240) < 1e-4, `inches scale bar = 240 in, got ${barLenIn}`);
+});
+
+test("measuresquare profile: draft status OR scale_confirmed:false triggers OT-NOTES warning stamp", () => {
+  const fromDraft = buildSheetDxf(syntheticMsqPlan({ scale_confirmed: true, status: "draft" }), { profile: "measuresquare" });
+  assert.ok(fromDraft.warnings.includes(SCALE_UNCONFIRMED_STAMP));
+  assert.ok(parseDxfForTest(fromDraft.dxf).entities.some((e) => e.layer === "OT-NOTES" && e.text === SCALE_UNCONFIRMED_STAMP));
+
+  const fromUnconf = buildSheetDxf(syntheticMsqPlan({ scale_confirmed: false, status: "approved" }), { profile: "measuresquare" });
+  assert.ok(fromUnconf.warnings.includes(SCALE_UNCONFIRMED_STAMP));
+  assert.ok(parseDxfForTest(fromUnconf.dxf).entities.some((e) => e.layer === "OT-NOTES" && e.text === SCALE_UNCONFIRMED_STAMP));
+});
+
+test("measuresquare profile: NTS sheet is skipped with a warning even when upp is 0", () => {
+  const ntsViaFlag = buildSheetDxf(syntheticMsqPlan({ nts: true, upp: 0 }), { profile: "measuresquare" });
+  assert.equal(ntsViaFlag.dxf, "");
+  assert.equal(ntsViaFlag.skipped_sheet, true);
+  assert.equal(ntsViaFlag.entities, 0);
+  assert.equal(ntsViaFlag.shapes, 0);
+  assert.equal(ntsViaFlag.skipped.length, 5);
+  assert.ok(ntsViaFlag.warnings.some((w) => /NOT TO SCALE/i.test(w)));
+
+  const ntsViaList = buildSheetDxf(syntheticMsqPlan({ nts_sheets: ["SYNTHETIC-A101.pdf#1"], upp: 0 }), { profile: "measuresquare" });
+  assert.equal(ntsViaList.skipped_sheet, true);
+  assert.ok(ntsViaList.warnings.some((w) => /NOT TO SCALE/i.test(w)));
+});
+
+test("polylabel places visual center strictly inside concave L-shapes and outside centered holes", () => {
+  const lShape: [number, number][] = [[0, 0], [40, 0], [40, 10], [10, 10], [10, 30], [0, 30]];
+  const ptL = polylabel(lShape);
+  assert.ok(pointInRing(ptL, lShape), "polylabel inside L-shape");
+
+  const outer: [number, number][] = [[0, 0], [30, 0], [30, 20], [0, 20]];
+  const hole: [number, number][] = [[10, 5], [20, 5], [20, 15], [10, 15]];
+  const ptH = polylabel(outer, [hole]);
+  assert.ok(pointInRing(ptH, outer), "polylabel inside outer ring");
+  assert.ok(!pointInRing(ptH, hole), "polylabel outside centered hole");
+});
+
+test("demo/measuresquare-synthetic-sample.dxf matches buildSheetDxf(syntheticMsqPlan(), { profile: 'measuresquare' })", () => {
+  const samplePath = fileURLToPath(new URL("../../demo/measuresquare-synthetic-sample.dxf", import.meta.url));
+  const disk = readFileSync(samplePath, "utf8");
+  const expected = buildSheetDxf(syntheticMsqPlan(), { profile: "measuresquare" }).dxf;
+  assert.equal(disk, expected, "committed synthetic sample DXF is up to date");
 });
